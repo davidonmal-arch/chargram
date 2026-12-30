@@ -3637,6 +3637,15 @@ async function doChangeNick() {
 }
 
 /* ---------- профиль другого игрока ---------- */
+let _trackAudio = null;
+function playTrack(src, name) {
+  if (!src) return toast('У игрока нет музыки', 'err');
+  try {
+    if (_trackAudio) { _trackAudio.pause(); _trackAudio = null; }
+    _trackAudio = new Audio(src); _trackAudio.volume = 0.6;
+    _trackAudio.play().then(() => toast('🎵 Играет: ' + esc(name || 'трек'), 'ok')).catch(() => toast('Нажмите ещё раз, чтобы включить звук', 'err'));
+  } catch (e) { toast('Не удалось воспроизвести', 'err'); }
+}
 function openBotProfile(name) {
   const color = avColor(name);
   const inv = (S.botInv && S.botInv[name]) || (S.botInv = S.botInv || {}, S.botInv[name] = Array.from({ length: rint(2, 5) }, () => pick(G)));
@@ -3652,6 +3661,37 @@ function openBotProfile(name) {
     '<div class="ggrid">' + inv.map(g => '<div class="gcard" data-act="openGiftDetail" data-gid="' + g.id + '"><div class="gift-art"><img src="' + g.img + '" loading="lazy"><div class="num">#' + g.num + '</div></div><div class="gc-pad"><span class="gc-price"><span class="coin-ic">★</span>' + fmtT(g.price) + '</span><div class="gc-name">' + esc(g.col) + '</div></div></div>').join('') + '</div>' +
     '<button class="btn" style="width:100%;margin-top:10px" data-act="dmBot" data-name="' + esc(name) + '">💬 Написать в личку</button></div>';
   showModal(html, true);
+}
+/* профиль реального игрока из базы (видны баннер, музыка, истории, подарки) */
+function openUserProfile(nick) {
+  const all = dbAccounts(); const a = all.find(x => (x.nick || '').toLowerCase() === String(nick).toLowerCase());
+  if (!a) return openBotProfile(nick);
+  // сейв игрока: из локальной БД (если есть) или из облака (если Firebase доступен)
+  let sv = null;
+  try { const db = dbLoad(); const rec = (db.byId && db.byId[a.id]) || (db.users && db.users[dbUserKey(a.nick)]); if (rec && rec.save) sv = rec.save; } catch (e) { }
+  const render = (sv) => {
+    const inv = (sv && sv.inv || []).map(it => GMAP[it.gid]).filter(Boolean);
+    const banner = sv && sv.banner;
+    const music = sv && sv.music;
+    const stories = (sv && sv.stories || []).filter(st => Date.now() - st.t < 6 * 3600 * 1000);
+    const heroStyle = banner ? 'background-image:linear-gradient(135deg,rgba(0,0,0,.25),rgba(0,0,0,.45)),url(' + banner + ');background-size:cover;background-position:center' : '';
+    const html = '<button class="x" data-close>✕</button>' +
+      '<div class="prof-hero" style="' + heroStyle + '"><div class="prof-av">' + avatarHtml(sv && sv.avatar || a.avatar || '🐸') + '</div>' +
+      '<div class="prof-name">' + esc(a.nick) + '</div><div class="prof-online"><span class="ic">' + (sv && sv.online || 1) + '</span> в сети</div>' +
+      '<div class="crystal-chip"><span>Кристаллы</span><span class="crystal-ic">◆</span><b>' + fmt(sv && sv.crystals || 0) + '</b></div></div>' +
+      '<div class="prof-body"><div class="prof-handle">@' + esc(a.handle || a.nick) + '</div>' +
+      (music && music.src ? '<div style="display:flex;align-items:center;gap:8px;margin-top:10px;padding:8px 11px;border-radius:12px;background:rgba(255,255,255,.05);border:1px solid var(--stroke)"><span style="font-size:16px">🎵</span><div style="flex:1;min-width:0;font-size:12px;color:#dbe8f6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(music.name || 'Музыка профиля') + '</div><button class="btn xs" data-act="playTrack" data-src="' + music.src + '" data-name="' + esc(music.name || 'трек') + '">▶ Играть</button></div>' : '') +
+      (stories.length ? '<div style="display:flex;gap:6px;overflow-x:auto;margin-top:10px">' + stories.map(st => '<div style="width:56px;height:80px;border-radius:10px;overflow:hidden;flex-shrink:0;border:1px solid var(--stroke)">' + (st.kind === 'video' ? '<video src="' + st.src + '" muted playsinline style="width:100%;height:100%;object-fit:cover"></video>' : '<img src="' + st.src + '" style="width:100%;height:100%;object-fit:cover">') + '</div>').join('') + '</div>' : '') +
+      '<div class="prof-stat"><span class="ic">⭐</span><div><div class="v">' + fmt(Math.round(inv.reduce((s, g) => s + g.price, 0) * 0.25)) + '</div><div class="k">Оценка коллекции</div></div></div>' +
+      '<div class="prof-stat"><span class="ic">🎁</span><div><div class="v">' + inv.length + ' подарков</div><div class="k">В коллекции</div></div></div>' +
+      (inv.length ? '<div class="ptabs"><div class="ptab on">🎁 Подарки <span class="n">' + inv.length + '</span></div></div><div class="ggrid">' + inv.slice(0, 24).map(g => '<div class="gcard" data-act="openGiftDetail" data-gid="' + g.id + '"><div class="gift-art"><img src="' + g.img + '" loading="lazy"><div class="num">#' + g.num + '</div></div><div class="gc-pad"><span class="gc-price"><span class="coin-ic">★</span>' + fmtT(g.price) + '</span><div class="gc-name">' + esc(g.col) + '</div></div></div>').join('') + '</div>' : '') +
+      '<button class="btn" style="width:100%;margin-top:10px" data-act="dmBot" data-name="' + esc(a.nick) + '">💬 Написать в личку</button></div>';
+    showModal(html, true);
+  };
+  if (sv) return render(sv);
+  // нет локально — пробуем облако
+  if (FB_ONLINE) { fbGetUser(a.nick).then(u => render(u && u.save || null)).catch(() => render(null)); }
+  else render(null);
 }
 
 /* список аккаунтов из локальной БД (с балансом, для админ-панели) */
@@ -4008,6 +4048,8 @@ const ACTIONS = {
   openStories: () => openStories(),
   delStory: el => { S.stories = (S.stories || []).filter(s => s.id !== el.dataset.id); save(); openStories(); },
   playMusic: () => playProfileMusic(),
+  playTrack: el => playTrack(el.dataset.src, el.dataset.name),
+  profileOf: el => { const n = el.dataset.name; const isBot = BOT_NAMES.includes(n); if (isBot) return openBotProfile(n); openUserProfile(n); },
   setBanner: () => { const f = $('#bannerFile'); if (f) f.click(); },
   setMusic: () => { const f = $('#musicFile'); if (f) f.click(); },
   removeBanner: () => { S.banner = null; save(); toast('Баннер убран', 'ok'); editProfile(); },
@@ -4169,7 +4211,7 @@ const ACTIONS = {
     addHistory('sell', 'Продажа из чата: ' + g.col + ' #' + g.num + ' за ' + fmt(ask) + ' ★', g.img, ask);
     toast('💸 Продано за ' + fmt(ask) + ' TON', 'ok'); checkAchievements(); save(); renderChatArea(true);
   },
-  profileOf: el => openBotProfile(el.dataset.name),
+  profileOf: el => { const n = el.dataset.name; if (BOT_NAMES.includes(n)) return openBotProfile(n); openUserProfile(n); },
   /* ---- покупка объявления из торгового чата ---- */
   buyFromChat: el => {
     const m = findMsg(el.dataset.mid); if (!m || !m.gid) return;
