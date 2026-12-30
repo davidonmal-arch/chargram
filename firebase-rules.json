@@ -11,6 +11,12 @@
       "$nick": {
         ".write": "auth != null && (!data.exists() || data.val() === auth.uid || newData.val() === auth.uid)"
       }
+    },
+    "inbox": {
+      "$uid": {
+        ".read": true,
+        ".write": "auth != null"
+      }
     }
   }
 }

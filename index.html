@@ -35,7 +35,13 @@ a{color:var(--acc);text-decoration:none;cursor:pointer}
 }
 
 /* плавающая кнопка «Сменить аккаунт» в правом нижнем углу */
-.switch-acc{position:fixed;right:16px;bottom:16px;z-index:60;display:flex;align-items:center;gap:7px;background:linear-gradient(135deg,#4a9be8,#3b7fff);color:#fff;border-radius:14px;padding:9px 15px;font-weight:650;font-size:12.5px;letter-spacing:.1px;box-shadow:0 8px 24px rgba(59,127,255,.45),inset 0 1px 0 rgba(255,255,255,.25);transition:.18s;cursor:pointer}
+.switch-acc{position:fixed;right:14px;bottom:14px;z-index:60;display:flex;align-items:center;gap:6px;background:linear-gradient(135deg,#4a9be8,#3b7fff);color:#fff;border-radius:13px;padding:6px 10px;font-weight:650;font-size:11.5px;letter-spacing:.1px;box-shadow:0 6px 18px rgba(59,127,255,.4),inset 0 1px 0 rgba(255,255,255,.25);transition:.18s;cursor:pointer;opacity:.88}
+.switch-acc svg{width:13px;height:13px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.switch-acc:hover{opacity:1}
+@media(max-width:900px){.switch-acc{padding:6px;border-radius:50%;right:10px;bottom:10px}.switch-acc span{display:none}}
+/* плавающая кнопка «Сменить аккаунт» внизу слева, чтобы не перекрывать поле ввода */
+.switch-acc{left:14px;right:auto;bottom:14px}
+@media(max-width:900px){.switch-acc{left:10px;right:auto}}
 .switch-acc:hover{transform:translateY(-2px);filter:brightness(1.08);box-shadow:0 12px 30px rgba(59,127,255,.6)}
 .switch-acc:active{transform:scale(.97)}
 .switch-acc svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:2}
@@ -1000,6 +1006,24 @@ function dbSave(db) { try { localStorage.setItem(DB_KEY, JSON.stringify(db)); } 
 function dbUserKey(nick) { return String(nick || '').trim().toLowerCase(); }
 /* --- Firebase RTDB: users/<uid> + nicks/<nick> = uid (ник — не ключ записи) --- */
 function fbRef(path) { return (FB_DB && FB_ONLINE) ? FB_DB.ref(path) : null; }
+/* личные сообщения игроков: inbox/<uid> — публично читаемо (чтобы любой мог написать), запись любому вошедшему.
+   Правило RTDB: inbox/$uid .read: true, .write: auth != null */
+function fbUidByNick(nick) { const k = dbUserKey(nick); const db = dbLoad(); const r = db.users && db.users[k]; return r && r.id ? r.id : null; }
+function fbWriteDm(toNick, msg) {
+  const db = FB_DB && FB_ONLINE ? FB_DB : null; if (!db) return Promise.resolve(false);
+  const key = dbUserKey(toNick);
+  const local = fbUidByNick(toNick);
+  const resolveId = local ? Promise.resolve(local) : db.ref('nicks/' + encodeURIComponent(key)).once('value').then(s => s.val()).catch(() => null);
+  return resolveId.then(toId => {
+    if (!toId) return false;
+    // запись идёт от имени текущего пользователя (auth != null); в inbox/<uid получателя>
+    return db.ref('inbox/' + encodeURIComponent(toId)).push(msg).then(() => true).catch(() => false);
+  });
+}
+function fbReadDms(uid) {
+  const db = FB_DB && FB_ONLINE ? FB_DB : null; if (!db || !uid) return Promise.resolve([]);
+  return db.ref('inbox/' + encodeURIComponent(uid)).limitToLast(50).once('value').then(s => { const v = s.val() || {}; return Object.keys(v).map(k => v[k]).filter(Boolean); }).catch(() => []);
+}
 function fbSetUser(user) {
   const id = user && user.id; if (!id) return Promise.resolve(false);
   const db = FB_DB && FB_ONLINE ? FB_DB : null; if (!db) return Promise.resolve(false);
@@ -1443,7 +1467,25 @@ function renderChatList() {
       html += '<div style="font-size:11px;color:var(--mut);padding:4px 8px 2px">Люди по запросу «' + esc(q) + '»</div>' + found.slice(0, 12).map(u =>
         '<div class="chat-item" data-act="' + (u.kind === 'bot' ? 'dmBot' : (u.kind === 'user' ? 'profileOf' : 'quickLogin')) + '" data-name="' + esc(u.name) + '" data-nick="' + esc(u.name) + '">' +
         '<div class="chat-av" style="background:' + avColor(u.name) + '">' + avLetter(u.name) + '</div>' +
-        '<div class="chat-info"><div class="chat-toprow"><div class="chat-name">' + esc(u.name) + '</div></div><div class="chat-preview">' + esc(u.sub) + '</div></div></div>').join('');
+        '<div class="chat-info"><div class="chat-toprow"><div class="chat-name">' + esc(u.name) + '</div></div><div class="chat-preview">' + esc(u.sub) + '</div></div>' +
+        '<span class="btn xs ghost" data-act="dmBot" data-name="' + esc(u.name) + '" onclick="event.stopPropagation()">💬 Написать</span></div>').join('');
+    }
+    // если такого ника нет локально — ищем в облаке (индекс nicks/<ник>) и предлагаем написать в личку
+    if (!found.some(u => u.name.toLowerCase() === q) && q.length >= 2) {
+      const cloudQ = q; window._cloudSearch = { q: cloudQ, ts: Date.now() };
+      html += '<div id="cloudSearchBox" style="font-size:11px;color:var(--mut);padding:6px 8px">🔎 Ищем «' + esc(q) + '» в облаке...</div>' +
+        '<div class="chat-item" data-act="dmBot" data-name="' + esc(q) + '"><div class="chat-av" style="background:#3a4a5c">💬</div><div class="chat-info"><div class="chat-toprow"><div class="chat-name">Написать @' + esc(q) + ' в личку</div></div><div class="chat-preview">даже если такого игрока ещё нет</div></div></div>';
+      if (FB_ONLINE) {
+        fbNickOwner(q).then(owner => {
+          const box = document.getElementById('cloudSearchBox'); if (!box) return;
+          if (window._cloudSearch && window._cloudSearch.q === q) {
+            if (owner) {
+              box.innerHTML = '✅ Найден игрок @' + esc(q);
+              box.insertAdjacentHTML('afterend', '<div class="chat-item" data-act="profileOf" data-name="' + esc(q) + '"><div class="chat-av" style="background:' + avColor(q) + '">' + avLetter(q) + '</div><div class="chat-info"><div class="chat-toprow"><div class="chat-name">' + esc(q) + '</div></div><div class="chat-preview">игрок · открыть профиль</div></div></div>');
+            } else { box.innerHTML = '🕵️ Игрок @' + esc(q) + ' ещё не зарегистрирован — можно написать в личку'; }
+          }
+        }).catch(() => { const box = document.getElementById('cloudSearchBox'); if (box) box.innerHTML = '🕵️ Игрок @' + esc(q) + ' не найден — можно написать в личку'; });
+      } else { const box = document.getElementById('cloudSearchBox'); if (box) box.innerHTML = '🕵️ Игрок @' + esc(q) + ' не найден — можно написать в личку'; }
     }
   }
   $('#chatList').innerHTML = html || '<div class="empty">Ничего не найдено</div>';
@@ -3081,7 +3123,7 @@ function tick() {
   }
 
   // ---------- DM: боты пишут офферы на мои подарки ----------
-  if (now - (S.lastDm || 0) > 14000 && S.inv.some(i => !i.listed && !(S.dms || []).some(d => d.offerUid === i.uid))) {
+  if (!(S.settings && S.settings.noBotTrades) && now - (S.lastDm || 0) > 14000 && S.inv.some(i => !i.listed && !(S.dms || []).some(d => d.offerUid === i.uid))) {
     S.lastDm = now;
     const it = pick(S.inv.filter(i => !i.listed && !(S.dms || []).some(d => d.offerUid === i.uid)));
     if (it) {
@@ -3859,7 +3901,27 @@ const ACTIONS = {
   openSettings: () => openSettings(),
   toggleSnow: () => { S.settings.snow = S.settings.snow === false; $('#snow').style.display = S.settings.snow === false ? 'none' : ''; save(); openSettings(); },
   toggleSound: () => { S.settings.sound = !S.settings.sound; if (S.settings.sound) beep(660, .12, 'triangle'); save(); openSettings(); },
-  toggleBotTrades: () => { S.settings.noBotTrades = !(S.settings && S.settings.noBotTrades); toast(S.settings.noBotTrades ? '🔄 Предложения обмена от ботов выключены' : '🔄 Предложения обмена от ботов включены', 'ok'); save(); openSettings(); },
+  toggleBotTrades: () => {
+    S.settings.noBotTrades = !(S.settings && S.settings.noBotTrades);
+    if (S.settings.noBotTrades) {
+      // выключили — убираем все активные трейд-предложения от ботов (в «Трейдах» и в личке) и сбрасываем таймеры
+      S.tradeOffers = (S.tradeOffers || []).filter(o => !(o.toMe && o.status === 'open'));
+      (S.dms || []).forEach(d => {
+        const msgs = S.chats['dm-' + d.id] || [];
+        msgs.forEach(m => { if (m.trade && m.trade.status === 'open') m.trade.status = 'declined'; });
+        d.tradeUid = null;
+      });
+      // убираем лишние «трейд»-диалоги ботов, чтобы не висели в списке чатов
+      (S.dms || []).filter(d => d.kind === 'trade').forEach(d => { delete S.chats['dm-' + d.id]; });
+      S.dms = (S.dms || []).filter(d => d.kind !== 'trade');
+      S.lastTradeDm = Date.now(); S.lastTradeOffer = Date.now();
+      toast('🔄 Предложения обмена от ботов выключены — старые убраны', 'ok');
+    } else {
+      S.lastTradeDm = 0; S.lastTradeOffer = 0;
+      toast('🔄 Предложения обмена от ботов включены', 'ok');
+    }
+    save(); openSettings(); if (S.onboarded) { renderChatArea(true); renderChatList(); }
+  },
   resetProgress: () => { if (confirm('Сбросить прогресс?')) { const acc = S.account; localStorage.removeItem(KEY); S = newState(); if (acc) { S.account = acc; S.onboarded = true; S.name = acc.nick; S.handle = acc.handle; S.avatar = acc.avatar; } seedMarket(); seedChannelPosts(); seedAuctions(); seedNameMarket(); seedNumberMarket(); closeModal(); renderAll(); save(); dbSyncUser(); } },
   changeNick: () => openChangeNick(),
   doChangeNick: () => doChangeNick(),
@@ -4007,9 +4069,16 @@ const ACTIONS = {
   },
   declineDmTrade: el => { const m = findMsg(el.dataset.id); if (!m) return; m.trade.status = 'declined'; pushChatMsg(S.activeChat, m.from, 'Ок, без обмена', {}); save(); renderChatArea(true); },
   dmBot: el => {
-    const name = el.dataset.name;
-    let dm = (S.dms || []).find(d => d.name === name);
-    if (!dm) { dm = { id: uid(), name, verified: false, unread: 0, kind: 'chat' }; S.dms.unshift(dm); if (S.dms.length > 12) { const old = S.dms.pop(); delete S.chats['dm-' + old.id]; } }
+    let name = String(el.dataset.name || '').trim().slice(0, 20); if (!name) return;
+    let dm = (S.dms || []).find(d => d.name.toLowerCase() === name.toLowerCase());
+    if (!dm) {
+      const isBot = BOT_NAMES.includes(name);
+      dm = { id: uid(), name, verified: isBot, unread: 0, kind: isBot ? 'chat' : 'user' };
+      S.dms.unshift(dm);
+      if (S.dms.length > 16) { const old = S.dms.pop(); delete S.chats['dm-' + old.id]; }
+      // стартовое сообщение в личке
+      if (!isBot) pushChatMsg('dm-' + dm.id, 'me', 'Привет! Это ' + esc(S.name) + ' 👋', { fromMe: true });
+    }
     S.activeChat = 'dm-' + dm.id; S.chatOpen = true; dm.unread = 0; closeModal(); save(); renderAll();
   },
   // свои аукционы
@@ -4363,8 +4432,8 @@ $('#sendBtn').addEventListener('click', () => {
   appendChatMessage(chatId, m);
   renderChatList();
   save();
-  // бот-эхо через 1–3 сек
-  if (chatId === 'tradechat' || chatId === 'learn' || chatId === 'adschat' || chatId.startsWith('dm-') || (getChannel(chatId) && getChannel(chatId).mine)) {
+  // бот-эхо через 1–3 сек (только для каналов/чатов и ботов; реальным игрокам — доставка через облако)
+  if (chatId === 'tradechat' || chatId === 'learn' || chatId === 'adschat' || (chatId.startsWith('dm-') && (() => { const d = (S.dms || []).find(x => 'dm-' + x.id === chatId); return d && BOT_NAMES.includes(d.name); })()) || (getChannel(chatId) && getChannel(chatId).mine)) {
     setTimeout(() => {
       if (document.hidden) return;
       const chObj = getChannel(chatId);
@@ -4382,7 +4451,54 @@ $('#sendBtn').addEventListener('click', () => {
       renderChatList(); save();
     }, 1000 + Math.random() * 2000);
   }
+  // 💬 личка реальному игроку — отправляем через облако (users/<uid>/dms)
+  if (chatId.startsWith('dm-')) {
+    const d = (S.dms || []).find(x => 'dm-' + x.id === chatId);
+    if (d && !BOT_NAMES.includes(d.name)) {
+      const payload = { from: S.name || 'me', fromId: (S.account && S.account.id) || '', to: d.name, text: esc(text.slice(0, 300)), t: Date.now() };
+      fbWriteDm(d.name, payload).then(ok => {
+        if (!ok) return;
+        // помечаем сообщение как доставленное (для повторной синхронизации)
+        const msgs = S.chats[chatId] || []; const last = msgs[msgs.length - 1];
+        if (last && last.text === payload.text) { last.dmSent = 1; save(); }
+      });
+    }
+  }
 });
+/* 📥 приём входящих личных сообщений из облака (для реальных игроков) */
+async function pollIncomingDms() {
+  if (!S.onboarded || !S.account || !S.account.id || !FB_ONLINE) return;
+  const myId = S.account.id;
+  const list = await fbReadDms(myId);
+  if (!list || !list.length) return;
+  let changed = false;
+  list.forEach(p => {
+    const from = String(p.from || '').trim(); if (!from || from === S.name) return;
+    if (!p.t || Date.now() - p.t > 24 * 3600 * 1000) return; // старые не тащим
+    const key = 'dm:' + from.toLowerCase() + ':' + p.t;
+    S._seenDm = S._seenDm || {};
+    if (S._seenDm[key]) return;
+    S._seenDm[key] = 1;
+    let dm = (S.dms || []).find(d => d.name.toLowerCase() === from.toLowerCase());
+    if (!dm) { dm = { id: uid(), name: from, verified: false, unread: 0, kind: 'user' }; S.dms.unshift(dm); if (S.dms.length > 16) { const old = S.dms.pop(); delete S.chats['dm-' + old.id]; } }
+    const cid = 'dm-' + dm.id;
+    if (!S.chats[cid]) S.chats[cid] = [];
+    const exists = S.chats[cid].some(m => m.text === p.text && Math.abs((m.t || 0) - p.t) < 3000);
+    if (!exists) { S.chats[cid].push({ id: uid(), from, text: p.text, t: p.t || Date.now() }); if (S.activeChat !== cid) dm.unread = (dm.unread || 0) + 1; changed = true; }
+  });
+  // ⬆️ мои исходящие, ещё не улетевшие в облако (например, получатель был оффлайн/не в базе) — досылаем
+  (S.dms || []).forEach(d => {
+    if (BOT_NAMES.includes(d.name)) return;
+    const msgs = S.chats['dm-' + d.id] || [];
+    msgs.forEach(m => {
+      if (m.from !== 'me' || m.dmSent) return;
+      const payload = { from: S.name || 'me', fromId: myId, to: d.name, text: m.text, t: m.t || Date.now() };
+      fbWriteDm(d.name, payload).then(ok => { if (ok) { m.dmSent = 1; save(); } });
+    });
+  });
+  if (changed) { save(); if (S.onboarded) { renderChatList(); if (S.chatOpen) renderChatArea(true); } }
+}
+setInterval(pollIncomingDms, 5000);
 $('#chatSearch').addEventListener('input', renderChatList);
 document.addEventListener('input', e => {
   if (e.target.id === 'newName') {
