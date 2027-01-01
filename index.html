@@ -2912,6 +2912,7 @@ function abuseOk(kind, max, winMs) {
 }
 function doListAuction(uidv) {
   const it = S.inv.find(i => i.uid === uidv); if (!it) return;
+  if (it.listed) return toast('Сначала снимите подарок с продажи или аукциона', 'err');
   const g = GMAP[it.gid];
   if (S.auctions.filter(a => a.sellerUid).length >= 5) return toast('🛡️ На аукционе одновременно можно держать максимум 5 своих лотов', 'err');
   const ab = abuseOk('auction', 10, 10 * 60 * 1000); if (!ab.ok) return toast('🛡️ Слишком часто выставляете аукционы — подождите ' + ab.left + ' сек', 'err');
@@ -2945,6 +2946,7 @@ function findMsg(id) {
 function marketBuy(id) {
   const m = S.market.find(x => x.id === id); if (!m) return;
   const g = GMAP[m.gid]; if (!g) return;
+  if (m.mine) return toast('Это ваш лот', 'err');
   if (S.balance < m.price) return toast('Недостаточно TON: нужно ' + fmt(m.price), 'err');
   S.balance -= m.price; S.stats.bought++; S.stats.spent += m.price;
   addToInv(m.gid); addXp(12);
@@ -2962,6 +2964,7 @@ function marketBuy(id) {
 }
 function sellGift(uidv) {
   const it = S.inv.find(i => i.uid === uidv); if (!it) return;
+  if (it.listed) return toast('Сначала снимите подарок с продажи или аукциона', 'err');
   const g = GMAP[it.gid]; const p = sellPrice(g);
   S.inv = S.inv.filter(i => i.uid !== uidv);
   S.balance += p; S.stats.sold++; S.stats.earned += p; S.stats.totalSold += p; questInc('sold');
@@ -2980,6 +2983,7 @@ function listGift(uidv) {
 }
 function doListGift(uidv) {
   const it = S.inv.find(i => i.uid === uidv); if (!it) return;
+  if (it.listed) return toast('Сначала снимите подарок с продажи или аукциона', 'err');
   if (S.market.filter(m => m.mine).length >= 15) return toast('🛡️ На маркете одновременно можно держать максимум 15 своих лотов', 'err');
   const ab = abuseOk('market', 30, 10 * 60 * 1000); if (!ab.ok) return toast('🛡️ Слишком часто выставляете лоты — подождите ' + ab.left + ' сек', 'err');
   const price = Math.max(1, Math.round(+$('#listPrice').value || 0));
@@ -3003,7 +3007,7 @@ function unlistGift(uidv) {
    TICK — bots, auctions, offers, notifications
    ===================================================================== */
 function tick() {
-  if (document.hidden) return;
+  if (document.hidden || !S.onboarded) return;
   const now = Date.now();
   let changed = false;
   energyRegen();
@@ -3323,7 +3327,20 @@ async function fbAuthLogin(nick, pw) {
     return { uid: cred.user.uid };
   } catch (e) { const code = e.code || e.message || 'error'; if (code === 'auth/operation-not-allowed' || code === 'auth/configuration-not-found') FB_AUTH_DISABLED = true; return { err: code }; }
 }
-function fbAuthLogout() { try { if (fbAuthReady() && FB_AUTH.currentUser) FB_AUTH.signOut(); } catch (e) { } }
+async function fbAuthLogout() {
+  if (fbAuthReady() && FB_AUTH.currentUser) await FB_AUTH.signOut();
+}
+async function switchToAuth(mode) {
+  const accountId = S.account?.id;
+  const saved = await save();
+  if (accountId && FB_ONLINE && accountId === fbCurrentUid() && !saved) return toast('Не удалось сохранить прогресс. Повторите выход.', 'err');
+  try { await fbAuthLogout(); } catch (e) { return toast('Не удалось выйти из аккаунта', 'err'); }
+  S.onboarded = false; S.account = null;
+  save(); closeModal(); authTab = mode;
+  if (mode === 'register') newCaptcha();
+  openAuth(mode);
+  const sw = $('#switchAccBtn'); if (sw) sw.classList.add('hidden');
+}
 /* uid текущего Firebase-пользователя (если вошёл) */
 function fbCurrentUid() { try { return FB_AUTH && FB_AUTH.currentUser ? FB_AUTH.currentUser.uid : null; } catch (e) { return null; } }
 /* --- регистрация нового аккаунта: ник + @юзернейм + пароль --- */
@@ -3527,7 +3544,7 @@ function publishMyPost(id, kind) {
   if (kind === 'giveaway') {
     post.kind = 'giveaway';
     // призы: выбранные игроком подарки (можно несколько); если не выбрано — берём первый доступный
-    const sel = (window._gwSel || []).map(u => S.inv.find(i => i.uid === u)).filter(Boolean);
+    const sel = [...new Set(window._gwSel || [])].map(u => S.inv.find(i => i.uid === u && !i.listed)).filter(Boolean);
     const myGifts = sel.length ? sel : S.inv.filter(i => !i.listed).slice(0, 1);
     if (myGifts.length) {
       post.giftGids = myGifts.map(it => it.gid);
@@ -3832,7 +3849,8 @@ const ACTIONS = {
   marketBuy: el => { S.marketOpen = true; marketBuy(el.dataset.id); },
   buyGift: async el => {
     const g = GMAP[el.dataset.gid]; if (!g) return;
-    const price = +el.dataset.price;
+    const price = g.price;
+    if (!Number.isFinite(price) || price <= 0) return toast('Некорректная цена', 'err');
     if (S.balance < price) return toast('Недостаточно TON: нужно ' + fmt(price), 'err');
     S.balance -= price; S.stats.bought++; S.stats.spent += price;
     addToInv(el.dataset.gid); addXp(12);
@@ -3927,12 +3945,12 @@ const ACTIONS = {
   },
   refreshCaptcha: () => { const c = newCaptcha(); const q = $('#regCapQ'); if (q) q.textContent = c.q; const i = $('#regCap'); if (i) i.value = ''; },
   openSwitchAccount: () => openSwitchAccount(),
-  switchNewAcc: () => { save(); fbAuthLogout(); S.onboarded = false; S.account = null; save(); closeModal(); authTab = 'register'; newCaptcha(); openAuth('register'); const sw = $('#switchAccBtn'); if (sw) sw.classList.add('hidden'); },
-  switchLoginAcc: () => { save(); fbAuthLogout(); S.onboarded = false; S.account = null; save(); closeModal(); authTab = 'login'; openAuth('login'); const sw = $('#switchAccBtn'); if (sw) sw.classList.add('hidden'); },
+  switchNewAcc: () => switchToAuth('register'),
+  switchLoginAcc: () => switchToAuth('login'),
   quickLogin: el => { closeModal(); authTab = 'login'; openAuth('login'); const n = $('#logNick'); if (n) { n.value = el.dataset.nick || ''; const p = $('#logPw'); if (p) p.focus(); } },
   doLogin: () => loginAccount($('#logNick').value, $('#logPw').value),
   authTab: el => { authTab = el.dataset.t; openAuth(authTab); },
-  openAuthSwitch: () => { save(); fbAuthLogout(); S.onboarded = false; S.account = null; save(); closeModal(); authTab = 'login'; openAuth('login'); const sw = $('#switchAccBtn'); if (sw) sw.classList.add('hidden'); },
+  openAuthSwitch: () => switchToAuth('login'),
   // admin
   openAdmin: () => openAdmin(),
   admGive: () => { const v = Math.max(1, Math.round(+$('#admAmt').value || 0)); S.balance += v; S.stats.earned += v; toast('🛡️ Выдано ' + fmt(v) + ' ★', 'gold'); save(); openAdmin(); },
