@@ -927,7 +927,6 @@ function newState() {
     collections: [],
     // «реальные» подписчики своих каналов: {channelId: [{id, name, avatar, at}]}
     channelSubs: {},
-    // пароли для админ-панели хранятся отдельно (localStorage chargram_pwvault), см. pwSet/pwGet
     // трейд-офферы: торг по цене (кто сколько просит)
     tradeCounter: null,
     name: 'verywag', handle: 'swaged', avatar: '🐸', emoji: '🖊️', bio: '@caliber, @infin1ty, @peble, @pinkiepie',
@@ -963,6 +962,7 @@ function newState() {
 let S;
 /* ---------- «база данных» аккаунтов: localStorage + Firebase Realtime Database ---------- */
 const DB_KEY = 'chargram_db_v1';
+let lastCloudSave = null;
 let FB_ONLINE = false, FB_WRITABLE = false, FB_UID = null, FB_AUTH_DISABLED = false;
 /* ===================== Пароли: PBKDF2-SHA256 + соль ===================== */
 const PW_ITER = 120000;
@@ -996,18 +996,13 @@ function hashPw(pw) {
 }
 function isLegacyHash(h) { return typeof h === 'string' && !h.startsWith('pbkdf2$'); }
 function dbLoad() { try { const d = JSON.parse(localStorage.getItem(DB_KEY) || 'null'); return d && d.users ? d : { users: {} }; } catch (e) { return { users: {} }; } }
-/* 🗝️ локальное хранилище паролей (только для админ-панели, в облако не пишется) */
-const PWVAULT_KEY = 'chargram_pwvault_v1';
-function pwVaultLoad() { try { return JSON.parse(localStorage.getItem(PWVAULT_KEY) || '{}'); } catch (e) { return {}; } }
-function pwVaultSave(o) { try { localStorage.setItem(PWVAULT_KEY, JSON.stringify(o)); } catch (e) { } }
-function pwSet(id, pw) { if (!id || !pw) return; const v = pwVaultLoad(); v[id] = pw; pwVaultSave(v); }
-function pwGet(id) { const v = pwVaultLoad(); return v[id] || null; }
-function dbSave(db) { try { localStorage.setItem(DB_KEY, JSON.stringify(db)); } catch (e) { } }
+try { localStorage.removeItem('chargram_pwvault_v1'); } catch (e) {}
+let localSaveError = false;
+function dbSave(db) { try { localStorage.setItem(DB_KEY, JSON.stringify(db)); } catch (e) { localSaveError = true; } }
 function dbUserKey(nick) { return String(nick || '').trim().toLowerCase(); }
 /* --- Firebase RTDB: users/<uid> + nicks/<nick> = uid (ник — не ключ записи) --- */
 function fbRef(path) { return (FB_DB && FB_ONLINE) ? FB_DB.ref(path) : null; }
-/* личные сообщения игроков: inbox/<uid> — публично читаемо (чтобы любой мог написать), запись любому вошедшему.
-   Правило RTDB: inbox/$uid .read: true, .write: auth != null */
+/* Входящие читает только получатель. */
 function fbUidByNick(nick) { const k = dbUserKey(nick); const db = dbLoad(); const r = db.users && db.users[k]; return r && r.id ? r.id : null; }
 function fbWriteDm(toNick, msg) {
   const db = FB_DB && FB_ONLINE ? FB_DB : null; if (!db) return Promise.resolve(false);
@@ -1017,7 +1012,7 @@ function fbWriteDm(toNick, msg) {
   return resolveId.then(toId => {
     if (!toId) return false;
     // запись идёт от имени текущего пользователя (auth != null); в inbox/<uid получателя>
-    return db.ref('inbox/' + encodeURIComponent(toId)).push(msg).then(() => true).catch(() => false);
+    return db.ref('inbox/' + encodeURIComponent(toId)).push({ ...msg, from: S.account.nick, nickKey: encodeURIComponent(dbUserKey(S.account.nick)) }).then(() => true).catch(() => false);
   });
 }
 function fbReadDms(uid) {
@@ -1025,12 +1020,12 @@ function fbReadDms(uid) {
   return db.ref('inbox/' + encodeURIComponent(uid)).limitToLast(50).once('value').then(s => { const v = s.val() || {}; return Object.keys(v).map(k => v[k]).filter(Boolean); }).catch(() => []);
 }
 function fbSetUser(user) {
-  const id = user && user.id; if (!id) return Promise.resolve(false);
+  const id = user && user.id; if (!id || id !== fbCurrentUid()) return Promise.resolve(false);
   const db = FB_DB && FB_ONLINE ? FB_DB : null; if (!db) return Promise.resolve(false);
   const rec = { id: id, nick: user.nick || '', handle: user.handle || '', avatar: user.avatar || '', pw: user.pw || null, createdAt: user.createdAt || Date.now(), lastSeen: Date.now(), save: user.save || null };
   const jobs = [db.ref('users/' + encodeURIComponent(id)).set(rec), db.ref('nicks/' + encodeURIComponent(dbUserKey(user.nick))).set(id)];
   return Promise.all(jobs)
-    .then(() => { FB_WRITABLE = true; fbStatus('ok'); return true; })
+    .then(() => { lastCloudSave = new Date(); FB_WRITABLE = true; fbStatus('ok'); return true; })
     .catch(e => { FB_WRITABLE = false; fbStatus('readonly'); return false; });
 }
 function fbStatus(state) {
@@ -1068,8 +1063,8 @@ async function fbClaimNick(nick, id) {
     const res = await ref.transaction(c => (c === null || c === undefined || c === id) ? id : undefined);
     // если правила запрещают запись (transaction не применился) — не блокируем регистрацию
     if (res.committed) return true;
-    return !res.snapshot || !res.snapshot.val() || res.snapshot.val() === id;
-  } catch (e) { return true; }
+    return false;
+  } catch (e) { return false; }
 }
 function fbReleaseNick(nick, id) {
   const db = FB_DB && FB_ONLINE ? FB_DB : null; if (!db) return Promise.resolve(false);
@@ -1090,8 +1085,8 @@ function fbInit() {
     // Анонимный вход Firebase Auth (если включён в консоли) — uid становится неизменяемым id аккаунта.
     // Если способ входа выключен — не дёргаем сеть, просто работаем без Auth.
     if (FB_AUTH && FB_AUTH_ANON) {
-      FB_AUTH.onAuthStateChanged(u => { FB_UID = u ? u.uid : null; updateAuthStatus(); });
-      FB_AUTH.signInAnonymously().then(c => { FB_UID = c.user && c.user.uid; updateAuthStatus(); }).catch(() => { });
+      FB_AUTH.onAuthStateChanged(u => { FB_UID = u ? u.uid : null; adminUid = null; if (u) u.getIdTokenResult().then(t => { if (fbCurrentUid() === u.uid && t.claims.admin === true) { adminUid = u.uid; renderAll(); } }).catch(() => {}); updateAuthStatus(); });
+      Promise.resolve(FB_AUTH.currentUser ? {user: FB_AUTH.currentUser} : null).then(existing => existing || FB_AUTH.signInAnonymously()).then(c => { FB_UID = c.user && c.user.uid; updateAuthStatus(); }).catch(() => { });
     }
     // при старте подтягиваем список пользователей в локальный кеш (users/<id>)
     FB_DB.ref('users').once('value').then(s => {
@@ -1109,8 +1104,8 @@ function fbInit() {
 }
 function updateAuthStatus() {
   const el = document.getElementById('authStatus'); if (!el) return;
-  el.innerHTML = FB_ONLINE ? '🟢 Firebase подключён — аккаунты синхронизируются в облаке' : '🟡 Офлайн-режим — аккаунты хранятся локально';
-  const ad = document.getElementById('admFbStatus'); if (ad) ad.innerHTML = FB_ONLINE ? (FB_WRITABLE ? '🟢 Firebase: запись и чтение' : '🟠 Firebase: чтение ок, запись запрещена правилами (нужен Rules .write: true)') : '🟡 Firebase офлайн — только локально';
+  el.innerHTML = FB_ONLINE ? (FB_WRITABLE ? '🟢 Сохранено в облаке ' + (lastCloudSave?.toLocaleTimeString() || '') : '🟠 Облачная запись не подтверждена') : '🟡 Офлайн-режим — аккаунты хранятся локально';
+  const ad = document.getElementById('admFbStatus'); if (ad) ad.innerHTML = FB_ONLINE ? (FB_WRITABLE ? '🟢 Firebase: запись и чтение' : '🟠 Firebase: чтение ок, запись запрещена правилами') : '🟡 Firebase офлайн — только локально';
   const sw = document.getElementById('switchAccBtn'); if (sw) sw.classList.toggle('hidden', !S.onboarded);
 }
 /* сохраняет текущий прогресс в запись пользователя (локально + Firebase) */
@@ -1127,7 +1122,7 @@ function dbSyncUser() {
   if (_fbSyncTimer) clearTimeout(_fbSyncTimer);
   _fbSyncTimer = setTimeout(() => { _fbSyncTimer = null; fbSetUser(rec); }, 400);
 }
-function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { } dbSyncUser(); }
+function save() { localSaveError = false; try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { localSaveError = true; } dbSyncUser(); if (localSaveError) toast("Не удалось сохранить прогресс на устройстве", "err"); }
 /* рекурсивно добирает отсутствующие ключи из fresh (вложенные объекты тоже) */
 function migrate(s, fresh) {
   if (!s || typeof s !== 'object') return fresh;
@@ -2577,7 +2572,13 @@ function editProfile() {
     const file = e.target.files && e.target.files[0]; if (!file) return;
     if (!/audio\/mpeg|\.mp3$/i.test(file.type + file.name)) return toast('Выберите .mp3 файл', 'err');
     if (file.size > 4 * 1024 * 1024) return toast('Трек слишком большой (до 4 МБ)', 'err');
-    const r = new FileReader(); r.onload = () => { S.music = { name: file.name.replace(/\.mp3$/i, ''), src: r.result }; save(); toast('🎵 Музыка профиля добавлена', 'gold'); editProfile(); }; r.readAsDataURL(file);
+    const r = new FileReader(); r.onload = async () => {
+      const owner = S.account?.id;
+      if (!owner || owner !== fbCurrentUid() || !FB_ONLINE) return toast('Для загрузки музыки нужен облачный аккаунт', 'err');
+      const track = FB_DB.ref('tracks/' + owner).push();
+      try { await track.set(r.result); } catch (e) { return toast('Не удалось загрузить трек', 'err'); }
+      if (S.account?.id !== owner) return;
+      S.music = { name: file.name, src: 'track:' + owner + '/' + track.key }; save(); toast('🎵 Музыка профиля добавлена', 'gold'); editProfile(); }; r.readAsDataURL(file);
   });
   const f = $('#avatarFile');
   if (f) f.addEventListener('change', e => {
@@ -3346,6 +3347,7 @@ async function registerAccount(nick, handle, pw) {
       const lg = await fbAuthLogin(nick, pw);
       if (lg.uid) { toast('Аккаунт с этим ником уже есть — выполняется вход', 'ok'); return loginAccount(nick, pw); }
     }
+    if (!res.uid) return toast('Не удалось зарегистрировать облачный аккаунт', 'err');
     if (res.uid) { id = res.uid; authMode = 'firebase'; }
   }
   // 2) локальный PBKDF2-хеш с солью — всегда (нужен как офлайн-фолбэк входа)
@@ -3356,12 +3358,11 @@ async function registerAccount(nick, handle, pw) {
   // проверка: если аккаунт с таким ником уже есть в локальной БД (например, от старой версии) — не дублируем
   if (dbLoad().users[key] && !dbLoad().users[key].auth) { /* старый локальный — перезапишем областью нового */ }
   // резервируем ник в облаке (если онлайн; при закрытых правилах не блокируем)
-  if (FB_ONLINE) { await fbRegisterAllowed(); await fbClaimNick(nick, id); }
+  if (FB_ONLINE) { await fbRegisterAllowed(); if (!await fbClaimNick(nick, id)) return toast('Не удалось закрепить ник', 'err'); }
   rlMarkRegister();
   const firstNum = genNumber(rint(0, COUNTRIES.length - 1), 'geo'); // случайный номер при регистрации (гео, случайная страна)
   const avatar = pick(['🐸', '😎', '🐱', '🦊', '🐼', '👑', '🚀', '💎', '🔥', '🌙', '⭐', '🎁', '🐧', '🦄']);
   const acc = { id, nick, handle, avatar, createdAt: Date.now(), balance: 50000, xp: 0, crystals: 10, inv: [], usernames: [], numbers: [firstNum], history: [], admin: false, pw: pwHash, auth: authMode };
-  pwSet(id, pw); // пароль для админ-панели (локально)
   list.push(acc); saveAccountList(list);
   // ⚠️ новый аккаунт начинает с ЧИСТОГО состояния (иначе данные старого аккаунта «сливаются» в новый)
   const fresh = newState();
@@ -3384,23 +3385,19 @@ async function loginAccount(nick, pw) {
   if (!pw) return toast('Введите пароль', 'err');
   const key = dbUserKey(nick);
   let u = null;
-  if (FB_ONLINE) {
-    u = await fbGetUser(nick);
-    if (u) { const db = dbLoad(); db.users = db.users || {}; db.users[key] = u; db.byId = db.byId || {}; if (u.id) db.byId[u.id] = u; dbSave(db); }
-  }
-  if (!u) u = (dbLoad().users || {})[key] || null;
-  let authed = false;
-  // 1) Firebase Auth: если аккаунт создан через Firebase (или пароль совпадает)
   if (FB_ONLINE && fbAuthReady()) {
     const res = await fbAuthLogin(nick, pw);
     if (res.uid) {
-      authed = true;
-      // uid из Firebase Auth — авторитетный; подтягиваем запись именно по нему
-      if (u && u.id !== res.uid) { const byId = await fbGetUserById(res.uid); if (byId) u = byId; else u.id = res.uid; }
-      if (!u) u = { id: res.uid, nick, handle: nick.toLowerCase(), avatar: '🐸', pw: null, auth: 'firebase', createdAt: Date.now(), save: null };
+      try {
+        u = (await FB_DB.ref('users/' + res.uid).once('value')).val();
+        if (!u || !u.save || u.id !== res.uid) return toast('Облачное сохранение не найдено. Вход остановлен.', 'err');
+      } catch (e) { return toast('Не удалось загрузить прогресс. Повторите вход.', 'err'); }
       u.auth = 'firebase';
     }
   }
+  let authed = !!u;
+  if (!u) u = (dbLoad().users || {})[key] || null;
+  if (!authed && FB_ONLINE && u && (u.auth === 'firebase' || u.save?.account?.auth === 'firebase')) return toast('Не удалось подтвердить вход', 'err');
   // 2) локальная проверка (PBKDF2 с солью или legacy djb2) — если Firebase Auth не сработал/офлайн
   if (!authed) {
     if (!u) {
@@ -3421,11 +3418,10 @@ async function loginAccount(nick, pw) {
   // загружаем прогресс пользователя
   const fresh = newState();
   let loaded = null;
-  if (u.save) { try { loaded = migrate(JSON.parse(JSON.stringify(u.save)), fresh); } catch (e) { loaded = null; } }
+  if (u.save) { try { loaded = migrate(JSON.parse(JSON.stringify(u.save)), fresh); } catch (e) { return toast("Ошибка чтения прогресса", "err"); } }
   S = loaded || fresh;
   S.account = { id: u.id, nick: u.nick, handle: u.handle, avatar: u.avatar, pw: u.pw, auth: u.auth || 'local', createdAt: u.createdAt };
   S.onboarded = true; S.name = u.nick; S.handle = u.handle || S.handle; if (u.avatar) S.avatar = u.avatar;
-  if (u.id) pwSet(u.id, pw);
   // чистим осиротевшие записи
   S.inv = (S.inv || []).filter(i => i && GMAP[i.gid]);
   S.market = (S.market || []).filter(m => m && GMAP[m.gid]);
@@ -3461,7 +3457,7 @@ function openAuth(tab) {
         '<input class="trap-field" id="regTrap" tabindex="-1" autocomplete="off" aria-hidden="true" placeholder="не заполняйте">' +
         '<div style="font-size:11px;color:var(--mut);line-height:1.45;margin-bottom:10px">💡 Прогресс сохраняется в базу (локально + Firebase) и доступен по нику и паролю. Пароль хранится как PBKDF2-хеш с солью.</div>' +
         '<button class="btn green" style="width:100%;padding:12px" data-act="doRegister">Создать аккаунт</button>') +
-    '<div id="authStatus" style="font-size:11px;color:var(--mut);text-align:center;margin-top:10px">' + (FB_ONLINE ? '🟢 Firebase подключён — аккаунты синхронизируются в облаке' : '🟡 Офлайн-режим — аккаунты хранятся локально') + '</div></div>';
+    '<div id="authStatus" style="font-size:11px;color:var(--mut);text-align:center;margin-top:10px">' + (FB_ONLINE ? (FB_WRITABLE ? '🟢 Сохранено в облаке ' + (lastCloudSave?.toLocaleTimeString() || '') : '🟠 Облачная запись не подтверждена') : '🟡 Офлайн-режим — аккаунты хранятся локально') + '</div></div>';
   showModal(html, { noClose: true });
 }
 function openSettings() {
@@ -3622,11 +3618,17 @@ function addStoryFile(file, kind) {
 }
 /* ---------- музыка профиля ---------- */
 let _profAudio = null;
-function playProfileMusic() {
+async function trackSource(src) {
+  if (!src.startsWith('track:')) return src;
+  const data = (await FB_DB.ref('tracks/' + src.slice(6)).once('value')).val();
+  if (!data) throw Error('Трек недоступен');
+  return data;
+}
+async function playProfileMusic() {
   if (!S.music || !S.music.src) return toast('Музыка не добавлена', 'err');
   try {
     if (_profAudio) { _profAudio.pause(); _profAudio = null; }
-    _profAudio = new Audio(S.music.src); _profAudio.volume = 0.6; _profAudio.play().catch(() => toast('Не удалось воспроизвести', 'err'));
+    _profAudio = new Audio(await trackSource(S.music.src)); _profAudio.volume = 0.6; _profAudio.play().catch(() => toast('Не удалось воспроизвести', 'err'));
     toast('🎵 Играет: ' + esc(S.music.name || 'музыка профиля'), 'ok');
   } catch (e) { toast('Ошибка воспроизведения', 'err'); }
 }
@@ -3680,11 +3682,11 @@ async function doChangeNick() {
 
 /* ---------- профиль другого игрока ---------- */
 let _trackAudio = null;
-function playTrack(src, name) {
+async function playTrack(src, name) {
   if (!src) return toast('У игрока нет музыки', 'err');
   try {
     if (_trackAudio) { _trackAudio.pause(); _trackAudio = null; }
-    _trackAudio = new Audio(src); _trackAudio.volume = 0.6;
+    _trackAudio = new Audio(await trackSource(src)); _trackAudio.volume = 0.6;
     _trackAudio.play().then(() => toast('🎵 Играет: ' + esc(name || 'трек'), 'ok')).catch(() => toast('Нажмите ещё раз, чтобы включить звук', 'err'));
   } catch (e) { toast('Не удалось воспроизвести', 'err'); }
 }
@@ -3748,32 +3750,18 @@ function dbAccounts() {
   return out;
 }
 /* ---------- админ-панель: только владелец, по секретному коду (не по нику!) ---------- */
-/* PBKDF2-хеш кода владельца: код 'farnaz2026' — хранится только как хеш, в профиле не участвует */
-const OWNER_CODE_HASH = 'pbkdf2$120000$chargram-admin-owner-salt-v1$5oK1geoMsZ3BT6gSVYGh3eoe4u+GuTizjRwuIo1Eazw=';
-function isOwnerUnlocked() { try { return sessionStorage.getItem('cg_owner') === '1'; } catch (e) { return !!S._owner; } }
+let adminUid = null;
+function isOwnerUnlocked() { return !!adminUid && adminUid === fbCurrentUid(); }
 function isAdmin() { return isOwnerUnlocked(); }
-async function verifyOwnerCode(code) {
-  const ok = await verifyPw(code, OWNER_CODE_HASH);
-  if (ok) { try { sessionStorage.setItem('cg_owner', '1'); } catch (e) { S._owner = true; } }
-  return ok;
-}
-function openAdminGate() {
-  const html = '<button class="x" data-close>✕</button><div class="m-title" style="padding-top:16px">🛡️ Админ-панель</div><div class="m-sub">Введите код владельца, чтобы открыть панель управления</div><div class="m-body">' +
-    '<div class="field"><label>Код владельца</label><input id="ownerCode" type="password" placeholder="••••••••" maxlength="40" autocomplete="off"></div>' +
-    '<button class="btn gold" style="width:100%" data-act="doOwnerLogin">Войти в админ-панель</button>' +
-    '<div style="font-size:11px;color:var(--mut);text-align:center;margin-top:10px">Доступ проверяется по коду, а не по нику — переименование профиля не даёт админку</div></div>';
-  showModal(html);
-}
+function openAdminGate() { toast('Нужна роль администратора Firebase', 'err'); }
 function openAdmin() {
   if (!isOwnerUnlocked()) return openAdminGate();
   const accounts = dbAccounts();
   const rows = accounts.map(a => {
     const del = (S.account && a.id === S.account.id) ? '' : '<button class="btn xs ghost" data-act="admDelAcc" data-id="' + esc(a.id) + '" data-nick="' + esc(a.nick || '') + '">Удалить</button>';
-    const pw = pwGet(a.id);
     const isMe = S.account && a.id === S.account.id;
     return '<div class="sell-card" style="padding:8px 11px"><div style="width:32px;height:32px;border-radius:50%;background:' + avColor(a.nick) + ';display:flex;align-items:center;justify-content:center;font-weight:700">' + avLetter(a.nick) + '</div><div style="flex:1;min-width:0"><div style="font-weight:600;font-size:13px">' + esc(a.nick) + (a.nick.toLowerCase() === 'farnaz' ? ' <span class="badge-pill gold">владелец</span>' : '') + (isMe ? ' <span class="badge-pill">вы</span>' : '') + '</div><div style="font-size:11px;color:var(--mut)">@' + esc(a.handle || '') + ' · ' + ago(a.createdAt || Date.now()) + (a.balance !== undefined ? ' · ' + fmt(a.balance) + ' ★' : '') + '</div>' +
-      '<div style="font-size:11px;color:#8fd0ff;margin-top:3px">🔑 ' + (pw ? 'пароль: <b style="color:#fff">' + esc(pw) + '</b>' : '<span style="color:var(--mut)">пароль не сохранён на этом устройстве</span>') + '</div></div>' +
-      '<div style="display:flex;flex-direction:column;gap:4px">' + (isMe ? '' : '<button class="btn xs green" data-act="admLoginAs" data-id="' + esc(a.id) + '" data-nick="' + esc(a.nick || '') + '">Войти</button>') + del + '</div></div>';
+      '</div>' + del + '</div>';
   }).join('');
   const html = '<button class="x" data-close>✕</button><div class="m-title" style="padding-top:16px">🛡️ Админ-панель <span class="badge-pill gold">владелец</span></div><div class="m-sub">Управление игрой и аккаунтом</div><div class="m-body">' +
     '<div class="field"><label>Выдать себе TON</label><div style="display:flex;gap:8px"><input type="number" id="admAmt" value="100000" min="1" style="flex:1"><button class="btn green" data-act="admGive">Выдать</button></div></div>' +
@@ -3951,38 +3939,8 @@ const ACTIONS = {
   admMaxLevel: () => { S.xp = 50 * 50 * 50; toast('⭐ Уровень 50!', 'gold'); save(); openAdmin(); },
   admFbTest: () => {
     if (!FB_DB) return toast('Firebase SDK не загружен', 'err');
-    FB_DB.ref('users/_test').set({ t: Date.now() }).then(() => { FB_WRITABLE = true; FB_ONLINE = true; toast('🟢 Firebase: запись работает!', 'ok'); updateAuthStatus(); openAdmin(); })
+    FB_DB.ref('adminDiagnostics/' + fbCurrentUid()).set({ t: Date.now() }).then(() => { FB_WRITABLE = true; FB_ONLINE = true; toast('🟢 Firebase: запись работает!', 'ok'); updateAuthStatus(); openAdmin(); })
       .catch(e => { FB_WRITABLE = false; toast('🔴 Запись запрещена: ' + (e.message || '').slice(0, 60), 'err'); updateAuthStatus(); openAdmin(); });
-  },
-  doOwnerLogin: async () => {
-    const code = ($('#ownerCode').value || '').trim();
-    if (!code) return toast('Введите код владельца', 'err');
-    const ok = await verifyOwnerCode(code);
-    if (!ok) return toast('Неверный код владельца', 'err');
-    toast('🛡️ Админ-панель разблокирована', 'gold');
-    renderAll(); openAdmin();
-  },
-  admLoginAs: el => {
-    // админ входит в любой аккаунт из списка: если пароль сохранён — обычный вход, иначе — прямой вход в сохранённый сейв
-    const id = el.dataset.id, nick = el.dataset.nick || '';
-    const pw = pwGet(id);
-    save(); fbAuthLogout();
-    if (pw && nick) { loginAccount(nick, pw); toast('🔑 Вход в аккаунт ' + esc(nick), 'gold'); return; }
-    // без пароля: берём запись из локальной/облачной БД и загружаем её сейв
-    let u = (dbLoad().byId || {})[id] || null;
-    if (!u) { const db = dbLoad(); Object.keys(db.users || {}).forEach(k => { if (!u && db.users[k] && db.users[k].id === id) u = db.users[k]; }); }
-    if (!u) return toast('Аккаунт не найден', 'err');
-    const fresh = newState(); let loaded = null;
-    if (u.save) { try { loaded = migrate(JSON.parse(JSON.stringify(u.save)), fresh); } catch (e) { } }
-    S = loaded || fresh;
-    S.account = { id: u.id, nick: u.nick, handle: u.handle, avatar: u.avatar, pw: u.pw, auth: u.auth || 'local', createdAt: u.createdAt };
-    S.onboarded = true; S.name = u.nick; S.handle = u.handle || S.handle; if (u.avatar) S.avatar = u.avatar;
-    if (!S.market || !S.market.length) seedMarket();
-    if (!S.channelPosts || !S.channelPosts.length) seedChannelPosts();
-    if (!S.auctions || !S.auctions.length) seedAuctions();
-    S.channelPosts.forEach(p => ensurePostState(p.id));
-    save(); closeModal(); renderAll();
-    toast('👤 Вы вошли как ' + esc(u.nick), 'gold');
   },
   admDelAcc: el => {
     if (!isAdmin()) return toast('Только для владельца', 'err');
@@ -4411,6 +4369,7 @@ document.addEventListener('click', e => {
   if (fold) { S.folder = fold.dataset.folder; S.chatOpen = true; save(); renderRail(); renderChatArea(); return; }
   const actEl = e.target.closest('[data-act]');
   if (actEl) {
+    if (actEl.dataset.act.startsWith('adm') && !isAdmin()) return;
     const fn = ACTIONS[actEl.dataset.act];
     if (fn) { e.preventDefault(); fn(actEl); return; }
   }
@@ -4473,7 +4432,7 @@ async function pollIncomingDms() {
   if (!list || !list.length) return;
   let changed = false;
   list.forEach(p => {
-    const from = String(p.from || '').trim(); if (!from || from === S.name) return;
+    const from = String(p.from || '').trim(); if (p.nickKey && encodeURIComponent(dbUserKey(from)) !== p.nickKey) return; if (!from || from === S.name) return;
     if (!p.t || Date.now() - p.t > 24 * 3600 * 1000) return; // старые не тащим
     const key = 'dm:' + from.toLowerCase() + ':' + p.t;
     S._seenDm = S._seenDm || {};
@@ -4578,7 +4537,6 @@ async function seedTesters() {
     if (!pwHash) continue;
     const acc = { id, nick, handle: nick, avatar: '🎁', createdAt: Date.now(), balance: 50000, xp: 0, crystals: 10, inv: [], usernames: [], numbers: [], history: [], admin: false, pw: pwHash, auth: 'local' };
     const list = accountList(); if (!list.some(a => a.nick.toLowerCase() === key)) list.push(acc); saveAccountList(list);
-    pwSet(id, t.pw);
     const fresh = Object.assign(newState(), { account: acc, onboarded: true, name: nick, handle: nick, avatar: '🎁' });
     const rec = { id, nick, handle: nick, avatar: '🎁', pw: pwHash, auth: 'local', createdAt: acc.createdAt, lastSeen: Date.now(), save: fresh };
     const db2 = dbLoad(); db2.users[key] = rec; db2.byId = db2.byId || {}; db2.byId[id] = rec; dbSave(db2);

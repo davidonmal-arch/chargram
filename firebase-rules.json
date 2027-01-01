@@ -9,13 +9,30 @@
     "nicks": {
       ".read": true,
       "$nick": {
-        ".write": "auth != null && (!data.exists() || data.val() === auth.uid || newData.val() === auth.uid)"
+        ".write": "auth != null && ((!data.exists() && newData.val() === auth.uid) || (data.val() === auth.uid && (!newData.exists() || newData.val() === auth.uid)))"
       }
     },
     "inbox": {
       "$uid": {
-        ".read": true,
-        ".write": "auth != null"
+        ".read": "auth != null && auth.uid === $uid",
+        "$message": {
+          ".write": "auth != null && !data.exists() && newData.child('fromId').val() === auth.uid",
+          ".validate": "newData.child('text').isString() && newData.child('text').val().length <= 1800 && newData.child('t').isNumber() && newData.child('nickKey').isString() && root.child('nicks').child(newData.child('nickKey').val()).val() === auth.uid && newData.child('from').val() === root.child('users').child(auth.uid).child('nick').val()"
+        }
+      }
+    },
+    "tracks": {
+      "$uid": {
+        "$track": {
+          ".read": "auth != null",
+          ".write": "auth != null && auth.uid === $uid",
+          ".validate": "newData.isString() && newData.val().length <= 5600000"
+        }
+      }
+    },
+    "adminDiagnostics": {
+      "$uid": {
+        ".write": "auth != null && auth.uid === $uid && auth.token.admin === true"
       }
     }
   }

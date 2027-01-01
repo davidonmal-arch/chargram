@@ -8,7 +8,7 @@
 ## Аккаунты
 
 - **Вход/регистрация:** ник + пароль (вкладки «Вход» / «Регистрация», капча при регистрации).
-- **Админ-панель:** кнопка «Админ» слева → код владельца **`farnaz2026`**. Внутри: выдача TON/кристаллов/XP, список аккаунтов с паролями, вход в любой аккаунт, база Firebase.
+Админ-панель требует Firebase Auth custom claim `admin: true`, назначенного владельцем проекта через Admin SDK.
 - **Тестовые аккаунты (с водяным знаком на весь экран):**
   - `testaccountkamil1` / `5419`
   - `testaccountsergey1` / `3167`
@@ -30,7 +30,7 @@
 
 - `index.html` — собранная игра (то, что открывается на GitHub Pages).
 - `template.html` — исходник (плейсхолдер `/*__DATA__*/`).
-- `build.js` — сборка `chargram.html` из шаблона + данных `../gift-sim/fragment-data.js`.
+- `build.js` — сборка `chargram.html` из шаблона + данных `fragment-data.js`.
 - `firebase-rules.json` — правила Realtime Database.
 - `test*.js` — Playwright-проверки.
 
