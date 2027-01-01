@@ -1109,7 +1109,10 @@ function updateAuthStatus() {
   const sw = document.getElementById('switchAccBtn'); if (sw) sw.classList.toggle('hidden', !S.onboarded);
 }
 /* сохраняет текущий прогресс в запись пользователя (локально + Firebase) */
-let _fbSyncTimer = null;
+let pendingCloudSaves = 0;
+window.addEventListener('beforeunload', e => {
+  if (pendingCloudSaves > 0) { e.preventDefault(); e.returnValue = ''; }
+});
 function dbSyncUser() {
   if (!S.account || !S.account.id) return;
   const db = dbLoad(); const key = dbUserKey(S.account.nick);
@@ -1118,11 +1121,11 @@ function dbSyncUser() {
   db.users = db.users || {}; db.users[key] = rec;
   db.byId = db.byId || {}; db.byId[S.account.id] = rec;
   dbSave(db);
-  // облако пишем с небольшой задержкой, чтобы не спамить RTDB на каждый save()
-  if (_fbSyncTimer) clearTimeout(_fbSyncTimer);
-  _fbSyncTimer = setTimeout(() => { _fbSyncTimer = null; fbSetUser(rec); }, 400);
+  if (!FB_ONLINE || rec.id !== fbCurrentUid()) return Promise.resolve(false);
+  pendingCloudSaves++;
+  return fbSetUser(rec).finally(() => { pendingCloudSaves--; });
 }
-function save() { localSaveError = false; try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { localSaveError = true; } dbSyncUser(); if (localSaveError) toast("Не удалось сохранить прогресс на устройстве", "err"); }
+function save() { localSaveError = false; try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { localSaveError = true; } const cloudSave = dbSyncUser(); if (localSaveError) toast("Не удалось сохранить прогресс на устройстве", "err"); return cloudSave; }
 /* рекурсивно добирает отсутствующие ключи из fresh (вложенные объекты тоже) */
 function migrate(s, fresh) {
   if (!s || typeof s !== 'object') return fresh;
@@ -3827,7 +3830,7 @@ const ACTIONS = {
   marketTab: el => { S.marketTab = el.dataset.t; $('#modal').innerHTML = marketHtml(); },
   marketBack: () => { S.marketOpen = true; $('#modal').innerHTML = marketHtml(); },
   marketBuy: el => { S.marketOpen = true; marketBuy(el.dataset.id); },
-  buyGift: el => {
+  buyGift: async el => {
     const g = GMAP[el.dataset.gid]; if (!g) return;
     const price = +el.dataset.price;
     if (S.balance < price) return toast('Недостаточно TON: нужно ' + fmt(price), 'err');
@@ -3835,9 +3838,10 @@ const ACTIONS = {
     addToInv(el.dataset.gid); addXp(12);
     addHistory('buy', 'Покупка: ' + g.col + ' #' + g.num + ' за ' + fmt(price) + ' ★', g.img, -price);
     pushEvent('🛒 Вы купили <b>' + esc(g.col) + ' #' + g.num + '</b> за ' + fmt(price) + ' ★', { img: g.img, title: g.col + ' #' + g.num, sub: 'Покупка в магазине', gid: g.id, btn: 'Открыть' });
-    toast('✅ Куплено: ' + esc(g.col) + ' #' + g.num, 'ok');
     checkAchievements();
-    save();
+    const saved = await save();
+    if (saved) toast('✅ Куплено и сохранено: ' + esc(g.col) + ' #' + g.num, 'ok');
+    else toast('Покупка сохранена на устройстве. Облачная запись не подтверждена.', 'err');
     if ($('#modal').innerHTML.includes('gd-hero')) openGiftDetail(g.id); else if (S.shopCol) $('#modal').innerHTML = shopCollectionHtml();
     renderChatArea(true);
   },
@@ -3851,9 +3855,10 @@ const ACTIONS = {
     const g = GMAP[c.slug + '-' + it.n];
     addHistory('buy', 'Покупка: ' + g.col + ' #' + g.num + ' за ' + fmt(floor.p) + ' ★', g.img, -floor.p);
     pushEvent('🛒 Вы купили <b>' + esc(g.col) + ' #' + g.num + '</b> за ' + fmt(floor.p) + ' ★', { img: g.img, title: g.col + ' #' + g.num, sub: 'Случайный подарок из коллекции', gid: g.id, btn: 'Открыть' });
-    toast('✅ Куплено: ' + esc(g.col) + ' #' + g.num, 'ok');
     checkAchievements();
-    save(); $('#modal').innerHTML = shopCollectionHtml();
+    const saved = await save();
+    if (saved) toast('✅ Куплено и сохранено: ' + esc(g.col) + ' #' + g.num, 'ok');
+    else toast('Покупка сохранена на устройстве. Облачная запись не подтверждена.', 'err'); $('#modal').innerHTML = shopCollectionHtml();
   },
   openGiftDetail: el => { S.marketOpen = false; openGiftDetail(el.dataset.gid); },
   giftToUpgrader: el => { const it = S.inv.find(i => i.gid === el.dataset.gid && !i.listed); upgSel = it ? it.uid : null; openCasino('upgrade'); },
