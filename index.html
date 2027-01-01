@@ -3845,7 +3845,7 @@ const ACTIONS = {
     if ($('#modal').innerHTML.includes('gd-hero')) openGiftDetail(g.id); else if (S.shopCol) $('#modal').innerHTML = shopCollectionHtml();
     renderChatArea(true);
   },
-  buyRandom: el => {
+  buyRandom: async el => {
     const c = BY_SLUG[el.dataset.slug]; if (!c) return;
     const floor = c.items[0];
     if (S.balance < floor.p) return toast('Недостаточно TON', 'err');
